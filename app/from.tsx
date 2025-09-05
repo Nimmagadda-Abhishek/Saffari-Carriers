@@ -1,0 +1,302 @@
+import React, { useEffect, useState, useRef } from 'react';
+import {
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  StyleSheet,
+  SafeAreaView,
+  StatusBar,
+  ActivityIndicator,
+  Keyboard,
+} from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { router } from 'expo-router';
+import { useAppStore, Place } from '@/store/appStore';
+import { placesService } from './services/placesService';
+import MapView, { Marker, Region } from '@/components/MapView';
+import * as Location from 'expo-location';
+
+const GOOGLE_API_KEY = process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY as string | undefined;
+
+const FromScreen = () => {
+  const [searchText, setSearchText] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [predictions, setPredictions] = useState<Place[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const { setFromLocation } = useAppStore();
+  const [region, setRegion] = useState<Region | undefined>(undefined);
+  const [selectedPlace, setSelectedPlace] = useState<Place | null>(null);
+  const mapRef = useRef<MapView>(null);
+
+  useEffect(() => {
+    (async () => {
+      let { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== 'granted') {
+        setError('Permission to access location was denied');
+        // Default to a known location if permission is denied
+        setRegion({
+          latitude: 12.9716,
+          longitude: 77.5946,
+          latitudeDelta: 0.0922,
+          longitudeDelta: 0.0421,
+        });
+        return;
+      }
+
+      let location = await Location.getCurrentPositionAsync({});
+      const newRegion = {
+        latitude: location.coords.latitude,
+        longitude: location.coords.longitude,
+        latitudeDelta: 0.0922,
+        longitudeDelta: 0.0421,
+      };
+      setRegion(newRegion);
+      reverseGeocode(newRegion.latitude, newRegion.longitude);
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!GOOGLE_API_KEY) {
+      setError('Google API key not configured');
+      return;
+    }
+    if (searchText.trim().length < 3) {
+      setPredictions([]);
+      return;
+    }
+
+    const timeout = setTimeout(async () => {
+      try {
+        setLoading(true);
+        setError(null);
+        const results = await placesService.getPlacePredictions(searchText);
+        setPredictions(
+          results.map((p) => ({ description: p.description, place_id: p.place_id }))
+        );
+      } catch (e: any) {
+        if (e.name === 'AbortError') return;
+        console.error('Google Places API error:', e);
+        setError('Unable to fetch location suggestions. Please try again.');
+        setPredictions([]);
+      } finally {
+        setLoading(false);
+      }
+    }, 300);
+
+    return () => {
+      clearTimeout(timeout);
+    };
+  }, [searchText, GOOGLE_API_KEY]);
+
+  const reverseGeocode = async (latitude: number, longitude: number) => {
+    try {
+      const result = await Location.reverseGeocodeAsync({ latitude, longitude });
+      if (result.length > 0) {
+        const address = result[0];
+        const formattedAddress = `${address.name}, ${address.street}, ${address.city}, ${address.postalCode}`;
+        setSearchText(formattedAddress);
+        setSelectedPlace({
+          description: formattedAddress,
+          place_id: '', // Reverse geocoding doesn't provide a place_id
+        });
+      }
+    } catch (error) {
+      console.error('Error reverse geocoding:', error);
+    }
+  };
+
+  const selectPlace = async (place: Place) => {
+    setSearchText(place.description);
+    setPredictions([]);
+    Keyboard.dismiss();
+
+    if (place.place_id) {
+      try {
+        const details = await placesService.getPlaceDetails(place.place_id);
+        if (details && details.geometry && details.geometry.location) {
+          const newRegion = {
+            latitude: details.geometry.location.lat,
+            longitude: details.geometry.location.lng,
+            latitudeDelta: 0.0922,
+            longitudeDelta: 0.0421,
+          };
+          setRegion(newRegion);
+          setSelectedPlace({ ...place, latitude: newRegion.latitude, longitude: newRegion.longitude });
+          if (mapRef.current) {
+            mapRef.current.animateToRegion(newRegion, 1000);
+          }
+        }
+      } catch (error) {
+        console.error("Error getting place details:", error);
+        setError("Could not get location details.");
+      }
+    }
+  };
+
+  const onRegionChangeComplete = (newRegion: Region) => {
+    setRegion(newRegion);
+    reverseGeocode(newRegion.latitude, newRegion.longitude);
+  };
+
+  const confirmLocation = () => {
+    if (selectedPlace) {
+      setFromLocation(selectedPlace);
+      router.back();
+    } else {
+      // Handle case where no location is selected
+      setError("Please select a location.");
+    }
+  };
+
+  return (
+    <SafeAreaView style={styles.container}>
+      <StatusBar barStyle="dark-content" backgroundColor="#fff" />
+      <View style={styles.header}>
+        <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
+          <Ionicons name="arrow-back" size={24} color="#E53E3E" />
+        </TouchableOpacity>
+        <Text style={styles.headerTitle}>Set Starting Point</Text>
+      </View>
+
+      <View style={styles.searchContainer}>
+        <Ionicons name="search" size={20} color="#999" style={styles.searchIcon} />
+        <TextInput
+          style={styles.searchInput}
+          placeholder="Search for a location"
+          value={searchText}
+          onChangeText={setSearchText}
+          placeholderTextColor="#999"
+        />
+      </View>
+
+      {loading && <ActivityIndicator size="small" color="#E53E3E" />}
+      {error && <Text style={{ color: 'red', textAlign: 'center' }}>{error}</Text>}
+      
+      {predictions.length > 0 && (
+        <View style={styles.predictionsContainer}>
+          {predictions.map((p) => (
+            <TouchableOpacity key={p.place_id} style={styles.listItem} onPress={() => selectPlace(p)}>
+              <Text style={styles.listItemText}>{p.description}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      )}
+
+      <View style={styles.mapContainer}>
+        {region ? (
+          <MapView
+            ref={mapRef}
+            style={styles.map}
+            initialRegion={region}
+            onRegionChangeComplete={onRegionChangeComplete}
+            showsUserLocation={true}
+            showsMyLocationButton={true}
+          >
+            <Marker coordinate={{ latitude: region.latitude, longitude: region.longitude }} />
+          </MapView>
+        ) : (
+          <ActivityIndicator size="large" color="#E53E3E" style={{ flex: 1 }} />
+        )}
+        <View style={styles.markerFixed}>
+            <Ionicons name="location" size={40} color="#E53E3E" />
+        </View>
+      </View>
+      
+      <TouchableOpacity style={styles.confirmButton} onPress={confirmLocation}>
+        <Text style={styles.confirmButtonText}>Confirm Location</Text>
+      </TouchableOpacity>
+    </SafeAreaView>
+  );
+};
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#fff',
+  },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E5E5E5',
+  },
+  backButton: {
+    marginRight: 16,
+  },
+  headerTitle: {
+    fontSize: 18,
+    fontWeight: '600',
+    color: '#333',
+  },
+  searchContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: 16,
+    marginVertical: 10,
+    paddingHorizontal: 16,
+    backgroundColor: '#F5F5F5',
+    borderRadius: 8,
+  },
+  searchIcon: {
+    marginRight: 12,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 16,
+    color: '#333',
+    height: 50,
+  },
+  predictionsContainer: {
+    backgroundColor: 'white',
+    marginHorizontal: 16,
+    borderRadius: 8,
+    elevation: 3,
+    shadowColor: '#000',
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  listItem: {
+    padding: 16,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F0F0F0',
+  },
+  listItemText: {
+    fontSize: 16,
+    color: '#333',
+  },
+  mapContainer: {
+    flex: 1,
+    position: 'relative',
+  },
+  map: {
+    ...StyleSheet.absoluteFillObject,
+  },
+  markerFixed: {
+    position: 'absolute',
+    top: '50%',
+    left: '50%',
+    marginLeft: -20,
+    marginTop: -40,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confirmButton: {
+    backgroundColor: '#E53E3E',
+    paddingVertical: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    margin: 16,
+    borderRadius: 8,
+  },
+  confirmButtonText: {
+    color: '#fff',
+    fontSize: 18,
+    fontWeight: '600',
+  },
+});
+
+export default FromScreen;
